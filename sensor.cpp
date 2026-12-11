@@ -1,180 +1,111 @@
-// Simulated soil probe (moisture, temp, NPK) + LoRaWAN-gateway uplink producer.
-// Primitives: periodic timer (CLOCK_MONOTONIC + pulse), ring buffer, pthread_mutex,
-//             MsgSendPulse for anomaly "interrupts".
-
 #include "edge_shared.hpp"
-
-#include <atomic>
-#include <cerrno>
-#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <iostream>
-#include <random>
 #include <sched.h>
-#include <thread>
 
-namespace {
-
-// RAII lock guard for raw POSIX pthread_mutex_t (compatible with QNX PRIO_INHERIT)
-class PosixMutexGuard {
-public:
-    explicit PosixMutexGuard(pthread_mutex_t& mtx) noexcept : mtx_(mtx) {
-        pthread_mutex_lock(&mtx_);
-    }
-    ~PosixMutexGuard() noexcept {
-        pthread_mutex_unlock(&mtx_);
-    }
-    PosixMutexGuard(const PosixMutexGuard&) = delete;
-    PosixMutexGuard& operator=(const PosixMutexGuard&) = delete;
-
-private:
-    pthread_mutex_t& mtx_;
-};
-
-telem_t make_sample(uint16_t src, uint32_t seq, std::mt19937& rng) {
-    std::uniform_int_distribution<int> moist_dist(0, 99);
-    std::uniform_int_distribution<int> temp_dist(0, 59);
-    std::uniform_int_distribution<int> npk_dist(0, 29);
-    std::uniform_int_distribution<int> drought_dist(0, 79);
-
-    telem_t s{};
-    s.src = src;
-    s.seq = seq;
-    s.ts_ns = now_ns();
-    s.moisture = 40.0 + static_cast<double>(moist_dist(rng)) / 10.0;  // 40..50 %
-    s.temp_c   = 24.0 + static_cast<double>(temp_dist(rng)) / 10.0;
-    s.npk      = 0.5  + static_cast<double>(npk_dist(rng)) / 100.0;
-
-    if (seq % 5 == 0) {
-        s.moisture = 20.0 + static_cast<double>(drought_dist(rng)) / 10.0; // drought event every 500 ms
-    }
-    if (seq % 37 == 36) {
-        s.moisture = 999.0; // injected sensor fault
-    }
-    return s;
-}
-
-} // namespace
-
-// ---- Concurrency problem #1: lost updates on the shared ring buffer ----
-// Baseline : read-modify-write of head with NO lock (sched_yield widens the race window).
-// Resolved : whole push protected by G.mtx.
-extern "C" void ring_push(const telem_t* s) {
-    if (G.resolved) {
-        pthread_mutex_lock(&G.mtx);
-    }
-
-    const uint32_t i = G.head;
-    if (!G.resolved) {
-        std::this_thread::yield();
-    }
+void ring_push(const telem_t *s)
+{
+    uint32_t i;
+    if (G.resolved) pthread_mutex_lock(&G.mtx);
+    i = G.head;
+    if (!G.resolved) sched_yield();
     G.ring[i % RING_SZ] = *s;
     G.head = i + 1;
-
-    if (G.resolved) {
-        pthread_mutex_unlock(&G.mtx);
-    }
-
-    // Standard C++ atomic increment on G.produced (C++20 std::atomic_ref; fallback below if C++17)
-#if __cpp_lib_atomic_ref >= 201806L
-    std::atomic_ref<uint32_t>(G.produced).fetch_add(1, std::memory_order_seq_cst);
-#else
-    __atomic_fetch_add(&G.produced, 1, __ATOMIC_SEQ_CST);
-#endif
+    if (G.resolved) pthread_mutex_unlock(&G.mtx);
+    __sync_fetch_and_add(&G.produced, 1);
 }
 
-extern "C" void* sensor_thread(void* /*unused*/) {
-    periodic_t p{};
+static void make_sample(telem_t *s, uint16_t src, uint32_t seq, uint64_t release_ns, unsigned *seed)
+{
+    std::memset(s, 0, sizeof *s);
+    s->src = src;
+    s->seq = seq;
+    s->ts_ns = release_ns;
+    s->moisture = 40.0 + (rand_r(seed) % 100) / 10.0;   // 40..50 %
+    s->temp_c   = 24.0 + (rand_r(seed) % 60) / 10.0;
+    s->npk      = 0.5  + (rand_r(seed) % 30) / 100.0;
+    if (seq % 5 == 0)   s->moisture = 20.0 + (rand_r(seed) % 80) / 10.0; // drought event every 500 ms
+    if (seq % 37 == 36) s->moisture = 999.0;                             // injected sensor fault
+}
+
+void *sensor_thread(void *)
+{
+    periodic_t p;
+    telem_t s;
     uint32_t seq = 0;
-    std::mt19937 rng{1};
+    unsigned seed = 1;
     double last_good = 45.0;
 
     set_rt_prio(PRIO_SENSOR);
-    periodic_init(&p, 10, 100); // T = 100 ms, first release at 10 ms
-
+    periodic_init(&p, 10, 100);                 // T = 100 ms, first release at epoch+10 ms
     while (G.run) {
-        periodic_wait(&p);
-        telem_t s = make_sample(SRC_SENSOR, seq++, rng);
+        uint64_t release_ns = periodic_wait(&p);
+        make_sample(&s, SRC_SENSOR, seq++, release_ns, &seed);
 
-        // Context-aware filter: reject physically impossible readings
-        if (s.moisture < 0.0 || s.moisture > 100.0) {
-            s.moisture = last_good;
-        } else {
-            last_good = s.moisture;
-        }
+        // context-aware filter: reject physically impossible readings
+        if (s.moisture < 0.0 || s.moisture > 100.0) s.moisture = last_good;
+        else last_good = s.moisture;
 
         ring_push(&s);
-        const bool anomaly = (s.moisture < MOIST_LOW);
+        bool anomaly = (s.moisture < MOIST_LOW);
 
-        {
-            PosixMutexGuard lock(G.mtx);
-            G.latest = s;
-            G.hb_sensor = now_ns();
-            if (anomaly) {
-                G.alarm = 1;
-                G.alarm_sample = s;
-                pthread_cond_signal(&G.cv); // wake hard-RT actuator (M2)
-            }
+        pthread_mutex_lock(&G.mtx);
+        G.latest = s;
+        G.hb_sensor = now_ns();
+        if (anomaly) {
+            G.alarm = 1;
+            G.alarm_sample = s;
+            pthread_cond_signal(&G.cv);         // wake hard-RT actuator (M2)
         }
+        pthread_mutex_unlock(&G.mtx);
 
-        if (anomaly && G.broker_coid >= 0) { // async anomaly notification to M3
+        if (anomaly && G.broker_coid >= 0)      // async anomaly notification to M3
             MsgSendPulse(G.broker_coid, SIGEV_PULSE_PRIO_INHERIT, PULSE_ANOMALY, static_cast<int>(s.seq));
-        }
     }
     return nullptr;
 }
 
-// Second producer: LoRaWAN gateway uplink (same priority -> real contention on ring)
-extern "C" void* lora_thread(void* /*unused*/) {
-    periodic_t p{};
+void *lora_thread(void *)
+{
+    periodic_t p;
+    telem_t s;
     uint32_t seq = 0;
-    std::mt19937 rng{7};
+    unsigned seed = 7;
 
     set_rt_prio(PRIO_SENSOR);
     periodic_init(&p, 10, 100);
-
     while (G.run) {
-        periodic_wait(&p);
-        telem_t s = make_sample(SRC_LORA, seq++, rng);
-        s.moisture = 45.0; // LoRa probe only feeds the buffer
+        uint64_t release_ns = periodic_wait(&p);
+        make_sample(&s, SRC_LORA, seq++, release_ns, &seed);
+        s.moisture = 45.0;                      // LoRa probe only feeds the buffer
         ring_push(&s);
     }
     return nullptr;
 }
 
-// Delay-tolerant uplink: 1 Hz secure telemetry to the broker
-extern "C" void* uplink_thread(void* /*unused*/) {
-    periodic_t p{};
-    req_t rq{};
-    rep_t rp{};
+void *uplink_thread(void *)
+{
+    periodic_t p;
+    req_t rq;
+    rep_t rp;
 
     set_rt_prio(PRIO_UPLINK);
     periodic_init(&p, 300, 1000);
-
     while (G.run) {
         periodic_wait(&p);
-        if (G.broker_coid < 0) {
-            continue;
-        }
-
-        rq = req_t{};
-        {
-            PosixMutexGuard lock(G.mtx);
-            rq.t = G.latest;
-        }
-
-        if (rq.t.src == 0) {
-            continue;
-        }
-
+        if (G.broker_coid < 0) continue;
+        std::memset(&rq, 0, sizeof rq);
+        pthread_mutex_lock(&G.mtx);
+        rq.t = G.latest;
+        pthread_mutex_unlock(&G.mtx);
+        if (rq.t.src == 0) continue;
         rq.type = MSG_TELEMETRY;
         telem_seal(&rq.t);
-
-        if (MsgSend(G.broker_coid, &rq, sizeof(rq), &rp, sizeof(rp)) == -1) {
-            std::cerr << "[UPLINK] MsgSend: " << std::strerror(errno) << '\n';
-        } else if (rp.status != 0) {
-            std::cerr << "[UPLINK] broker rejected telemetry (status " << rp.status << ")\n";
-        }
+        if (MsgSend(G.broker_coid, &rq, sizeof rq, &rp, sizeof rp) == -1)
+            std::perror("[UPLINK] MsgSend");
+        else if (rp.status != 0)
+            std::fprintf(stderr, "[UPLINK] broker rejected telemetry (status %d)\n", rp.status);
     }
     return nullptr;
 }
